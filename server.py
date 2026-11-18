@@ -13,6 +13,7 @@
 """
 import hashlib
 import hmac
+import copy
 import json
 import os
 import queue
@@ -25,7 +26,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(ROOT, "data")
 AUTH_FILE = os.path.join(DATA, "_auth.json")
@@ -41,8 +42,12 @@ STATIC = {
 }
 EVENT_ID = r"([A-Za-z0-9_-]{6,40})"
 R_EVENT = re.compile(r"^/api/events/%s$" % EVENT_ID)
-R_EVENT_SUB = re.compile(r"^/api/events/%s/(info|stream|login|password)$" % EVENT_ID)
+R_EVENT_SUB = re.compile(r"^/api/events/%s/(info|stream|login|password|rosters|import-roster)$" % EVENT_ID)
 R_ADMIN_EVENT = re.compile(r"^/api/admin/events/%s$" % EVENT_ID)
+R_ADMIN_EVENT_ACT = re.compile(r"^/api/admin/events/%s/(copy|to-roster)$" % EVENT_ID)
+R_ROSTER = re.compile(r"^/api/admin/rosters/%s$" % EVENT_ID)
+ROSTERS = os.path.join(DATA, "rosters")
+STATUS_FIELDS = ("checkedInAt", "introducedAt", "proxy")
 MAX_BODY = 5 * 1024 * 1024
 MIN_PASSWORD = 4
 TOKEN_DAYS = 14          # 平板輸入一次密碼後可使用的天數
@@ -164,6 +169,86 @@ def kick(event_id=None):
         if event_id is None or eid == event_id:
             for q in queues:
                 q.put(KICK)
+
+
+# ---------- 名單庫 ----------
+def roster_file(roster_id):
+    return os.path.join(ROSTERS, roster_id + ".json")
+
+
+def load_roster(roster_id):
+    try:
+        with open(roster_file(roster_id), encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def save_roster(roster_id, data):
+    os.makedirs(ROSTERS, exist_ok=True)
+    data["updatedAt"] = int(time.time() * 1000)
+    write_json(roster_file(roster_id), data)
+
+
+def roster_ids():
+    return sorted(f[:-5] for f in os.listdir(ROSTERS) if f.endswith(".json")) if os.path.isdir(ROSTERS) else []
+
+
+def new_id():
+    return secrets.token_urlsafe(9).replace("-", "x").replace("_", "y")
+
+
+def clean_guests(guests):
+    """複製名單時去掉報到、介紹、代理紀錄。"""
+    out = {}
+    for gid, g in (guests or {}).items():
+        if isinstance(g, dict):
+            out[gid] = {k: v for k, v in g.items() if k not in STATUS_FIELDS}
+    return out
+
+
+def merge_guests(target, source):
+    """把 source（名單庫）的貴賓併入 target（活動）。
+    姓名＋單位相同視為重複而略過；類別依名稱對應，沒有的類別會以名單庫的權重新增。"""
+    cats = target.setdefault("categories", {})
+    guests = target.setdefault("guests", {})
+    by_name = {c.get("name"): cid for cid, c in cats.items() if isinstance(c, dict)}
+    src_cats = source.get("categories") or {}
+    existing = {(g.get("name"), g.get("org") or "") for g in guests.values() if isinstance(g, dict)}
+    added = skipped = new_cats = 0
+    now = int(time.time() * 1000)
+    for g in (source.get("guests") or {}).values():
+        if not isinstance(g, dict) or not g.get("name"):
+            continue
+        key = (g.get("name"), g.get("org") or "")
+        if key in existing:
+            skipped += 1
+            continue
+        existing.add(key)
+        guest = {k: g[k] for k in ("name", "title", "org", "note", "weight") if g.get(k) not in (None, "")}
+        src_cat = src_cats.get(g.get("cat")) if g.get("cat") else None
+        if isinstance(src_cat, dict) and src_cat.get("name"):
+            name = src_cat["name"]
+            if name not in by_name:
+                cid = secrets.token_hex(3)
+                cats[cid] = {"name": name, "weight": src_cat.get("weight", 50)}
+                by_name[name] = cid
+                new_cats += 1
+            guest["cat"] = by_name[name]
+        guest["createdAt"] = now
+        guests[secrets.token_hex(5)] = guest
+        added += 1
+    return {"added": added, "skipped": skipped, "newCats": new_cats}
+
+
+def roster_summary(roster_id):
+    data = load_roster(roster_id) or {}
+    return {
+        "id": roster_id,
+        "name": data.get("name") or "",
+        "guests": len(data.get("guests") or {}),
+        "updatedAt": data.get("updatedAt"),
+    }
 
 
 def event_summary(event_id):
@@ -346,6 +431,24 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(409, "no password")
                 self.check_login(event_id, self.json_body().get("password"))
                 return self.send_body(200, {"token": make_token(event_id)})
+            if action == "rosters" and method == "GET":
+                self.require_event(event_id)
+                rosters = sorted((roster_summary(r) for r in roster_ids()), key=lambda r: r["name"])
+                return self.send_body(200, {"rosters": rosters})
+            if action == "import-roster" and method == "POST":
+                self.require_event(event_id)
+                roster_id = str(self.json_body().get("rosterId") or "")
+                roster = load_roster(roster_id) if re.fullmatch(r"[A-Za-z0-9_-]{6,40}", roster_id) else None
+                if not roster:
+                    raise ApiError(404, "roster not found")
+                with lock:
+                    data = load(event_id) or {}
+                    result = merge_guests(data, roster)
+                    write_json(event_file(event_id), data)
+                    message = json.dumps(data, ensure_ascii=False)
+                    for q in subscribers.get(event_id, []):
+                        q.put(message)
+                return self.send_body(200, result)
             if action == "password" and method == "POST":
                 self.require_event(event_id)
                 password = self.json_body().get("password")
@@ -404,6 +507,87 @@ class Handler(BaseHTTPRequestHandler):
             events = [event_summary(i) for i in ids]
             events.sort(key=lambda e: e["updatedAt"] or 0, reverse=True)
             return self.send_body(200, {"events": events})
+        m = R_ADMIN_EVENT_ACT.match(path)
+        if m and method == "POST":
+            self.require_admin()
+            event_id, action = m.groups()
+            src = load(event_id)
+            if src is None:
+                raise ApiError(404, "not found")
+            body = self.json_body()
+            name = str(body.get("name") or "").strip()
+            if not name:
+                raise ApiError(400, "name required")
+            now = int(time.time() * 1000)
+            if action == "copy":
+                password = body.get("password")
+                if not valid_password(password):
+                    raise ApiError(400, "password too short", min=MIN_PASSWORD)
+                data = {
+                    "name": name,
+                    "createdAt": now,
+                    "categories": copy.deepcopy(src.get("categories") or {}),
+                    "guests": clean_guests(src.get("guests")),
+                }
+                record = hash_password(password)
+                with lock:
+                    new = new_id()
+                    write_json(event_file(new), data)
+                    auth["events"][new] = record
+                    save_auth()
+                return self.send_body(200, {"id": new})
+            roster = {
+                "name": name,
+                "createdAt": now,
+                "categories": copy.deepcopy(src.get("categories") or {}),
+                "guests": clean_guests(src.get("guests")),
+            }
+            with lock:
+                new = new_id()
+                save_roster(new, roster)
+            return self.send_body(200, {"id": new})
+
+        # ---- 名單庫（系統管理者） ----
+        if path == "/api/admin/rosters" and method == "GET":
+            self.require_admin()
+            rosters = sorted((roster_summary(r) for r in roster_ids()), key=lambda r: r["updatedAt"] or 0, reverse=True)
+            return self.send_body(200, {"rosters": rosters})
+        if path == "/api/admin/rosters" and method == "POST":
+            self.require_admin()
+            name = str(self.json_body().get("name") or "").strip()
+            if not name:
+                raise ApiError(400, "name required")
+            now = int(time.time() * 1000)
+            with lock:
+                new = new_id()
+                save_roster(new, {"name": name, "createdAt": now, "categories": {}, "guests": {}})
+            return self.send_body(200, {"id": new})
+        m = R_ROSTER.match(path)
+        if m:
+            self.require_admin()
+            roster_id = m.group(1)
+            if method == "GET":
+                data = load_roster(roster_id)
+                if data is None:
+                    raise ApiError(404, "not found")
+                return self.send_body(200, data)
+            if method == "POST":
+                updates = self.json_body()
+                with lock:
+                    data = load_roster(roster_id)
+                    if data is None:
+                        raise ApiError(404, "not found")
+                    apply_paths(data, updates)
+                    save_roster(roster_id, data)
+                return self.send_body(200, data)
+            if method == "DELETE":
+                with lock:
+                    try:
+                        os.remove(roster_file(roster_id))
+                    except FileNotFoundError:
+                        raise ApiError(404, "not found")
+                return self.send_body(200, {"ok": True})
+
         m = R_ADMIN_EVENT.match(path)
         if m and method == "DELETE":
             self.require_admin()
@@ -490,7 +674,7 @@ def main():
         print("埠號 %d 已被占用，系統可能已經在執行中。" % PORT)
         sys.exit(1)
 
-    print("VVIP-System V1.1版 by Ethan\n貴賓報到系統 v%s 已啟動（關閉這個視窗即停止）\n" % VERSION)
+    print("VVIP-System V%s版 by Ethan\n" % VERSION.rsplit(".", 1)[0] + "貴賓報到系統 v%s 已啟動（關閉這個視窗即停止）\n" % VERSION)
     print_urls()
     print("\n平板需與這台電腦連到同一個網路。資料存放於 data/ 資料夾。")
     if not auth["admin"]:

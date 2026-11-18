@@ -25,7 +25,7 @@
     ['家長會', 60], ['社區及民間團體', 50], ['校友及其他', 40],
   ];
   const NEW_MS = 90 * 1000; // 報到後多久內標示「剛到」
-  const BRAND = 'VVIP-System V1.1版 by Ethan';
+  const BRAND = 'VVIP-System V1.2版 by Ethan';
   const brandFoot = `<p class="brand-foot">${BRAND}</p>`;
   const titled = (name) => (name ? name + '｜' : '') + '貴賓報到｜VVIP-System';
 
@@ -133,6 +133,17 @@
     async adminEvents() { return (await api('GET', 'admin/events', undefined, tokens.get('admin'))).events; }
     async adminDelete(id) { await api('DELETE', 'admin/events/' + id, undefined, tokens.get('admin')); tokens.set(id, ''); }
     async adminResetPassword(id, password) { await api('POST', `events/${id}/password`, { password }, tokens.get('admin')); }
+    async adminCopy(id, name, password) { return (await api('POST', `admin/events/${id}/copy`, { name, password }, tokens.get('admin'))).id; }
+    async adminToRoster(id, name) { return (await api('POST', `admin/events/${id}/to-roster`, { name }, tokens.get('admin'))).id; }
+
+    // 名單庫
+    async adminRosters() { return (await api('GET', 'admin/rosters', undefined, tokens.get('admin'))).rosters; }
+    async rosterCreate(name) { return (await api('POST', 'admin/rosters', { name }, tokens.get('admin'))).id; }
+    rosterGet(rid) { return api('GET', 'admin/rosters/' + rid, undefined, tokens.get('admin')); }
+    rosterUpdate(rid, updates) { return api('POST', 'admin/rosters/' + rid, updates, tokens.get('admin')); }
+    rosterDelete(rid) { return api('DELETE', 'admin/rosters/' + rid, undefined, tokens.get('admin')); }
+    async eventRosters(id) { return (await api('GET', `events/${id}/rosters`, undefined, this.tok(id))).rosters; }
+    importRoster(id, rosterId) { return api('POST', `events/${id}/import-roster`, { rosterId }, this.tok(id)); }
   }
 
   const MIN_PW = 4;
@@ -209,19 +220,26 @@
     (a.checkedInAt || Infinity) - (b.checkedInAt || Infinity) ||
     a.name.localeCompare(b.name, 'zh-Hant');
 
-  const upd = (updates) => store.update(cur.id, updates).catch((e) => {
+  // 寫入目前開啟的活動或名單庫；名單庫沒有即時推送，寫入後直接用回傳的資料重畫
+  function writer() {
+    const c = cur;
+    if (c.kind === 'roster') return (u) => store.rosterUpdate(c.id, u).then((data) => { if (cur === c) { cur.data = data; refresh(); } });
+    return (u) => store.update(c.id, u);
+  }
+  const upd = (updates) => writer()(updates).catch((e) => {
     console.error(e);
-    if (e?.status === 401) { toast('權限已失效，請重新輸入活動密碼'); lockCurrent(); }
+    if (e?.status === 401 && cur?.kind === 'roster') { toast('管理者登入已失效'); location.hash = '#/admin'; }
+    else if (e?.status === 401) { toast('權限已失效，請重新輸入活動密碼'); lockCurrent(); }
     else toast('儲存失敗，請檢查網路連線');
   });
   function updUndo(updates, msg) {
-    const id = cur.id, prev = {};
+    const write = writer(), prev = {};
     for (const p in updates) {
       const v = getPath(cur.data, p);
       prev[p] = v === undefined ? null : JSON.parse(JSON.stringify(v));
     }
     upd(updates);
-    toast(msg, () => store.update(id, prev).catch(() => toast('復原失敗，請檢查網路連線')));
+    toast(msg, () => write(prev).catch(() => toast('復原失敗，請檢查網路連線')));
   }
 
   // ---------- 提示與對話框 ----------
@@ -383,6 +401,13 @@
   }
 
   function topBar() {
+    if (cur.kind === 'roster') {
+      return `<header class="top">
+        <a class="home" href="#/admin" aria-label="回系統管理">‹</a>
+        <div class="ev"><div class="ev-name" id="evName"></div><div class="conn on">名單庫</div></div>
+        <a class="btn sm" href="#/admin">回系統管理</a>
+      </header>`;
+    }
     const tab = (v, label) => `<a href="#/e/${cur.id}/${v}" class="${cur.view === v ? 'on' : ''}">${label}</a>`;
     return `<header class="top">
       <a class="home" href="#" aria-label="回首頁">‹</a>
@@ -535,17 +560,19 @@
         <div class="grow"><b>${label}</b><div class="url">${esc(base + v)}</div></div>
         <button class="btn sm" data-act="copy" data-url="${esc(base + v)}">複製連結</button>
       </div>`;
+    const isRoster = cur.kind === 'roster';
     return `<div class="wrap">
       <div class="panel">
-        <h2>活動名稱</h2><p class="hint"></p>
+        <h2>${isRoster ? '名單名稱' : '活動名稱'}</h2>
+        <p class="hint">${isRoster ? '這份名單存在名單庫，可在任何活動的「設定」頁匯入。修改這裡不會影響已經匯入過的活動。' : ''}</p>
         <input class="field" id="evNameInput" autocomplete="off">
       </div>
-      <div class="panel">
+      ${isRoster ? '' : `<div class="panel">
         <h2>平板連結</h2>
         <p class="hint">${mode === 'local' ? '示範模式下連結只能在這台裝置使用；設定 Firebase 後，其他平板掃 QR code 即可加入。' : location.hostname === 'localhost' || location.hostname === '127.0.0.1' ? '目前是用 localhost 開啟，這裡的連結與 QR code 平板無法使用。請改用啟動視窗顯示的內部網址開啟本頁，再讓平板掃描。' : '用平板掃 QR code 或開啟連結，輸入活動密碼即可加入，建議「加入主畫面」全螢幕使用。'}</p>
         ${link('desk', '報到處')}${link('stage', '校長')}
-      </div>
-      ${store.secure ? `<div class="panel">
+      </div>`}
+      ${store.secure && !isRoster ? `<div class="panel">
         <h2>活動密碼</h2>
         <p class="hint">平板開啟上方連結時需輸入活動密碼。變更後，其他已登入的平板會被登出，需輸入新密碼。${cur.info?.asAdmin ? '<br>目前以系統管理者身分開啟。' : ''}</p>
         <form class="stack" id="pwForm">
@@ -562,8 +589,16 @@
         <div id="cats"></div>
         <button class="btn sm" data-act="addCat">＋ 新增類別</button>
       </div>
+      ${store.secure && !isRoster ? `<div class="panel">
+        <h2>從名單庫匯入</h2>
+        <p class="hint">把常用名單加入本活動；姓名與單位相同的貴賓會略過。名單庫由系統管理者維護。</p>
+        <div class="row">
+          <select class="field grow" id="rosterPick"><option value="">載入中…</option></select>
+          <button class="btn primary" data-act="importRoster">匯入</button>
+        </div>
+      </div>` : ''}
       <div class="panel">
-        <h2>匯入名單</h2>
+        <h2>${isRoster ? '貼上或匯入貴賓' : '匯入名單'}</h2>
         <p class="hint">從 Excel／Google 試算表直接複製貼上，或選擇 CSV 檔。欄位順序：姓名、職稱、單位、類別、權重（可省略）、備註（可省略）；有標題列會自動對應。</p>
         <textarea class="field" id="importText" rows="5" placeholder="王大明&#9;議員&#9;○○市議會&#9;民意代表"></textarea>
         <div class="row" style="margin-top:10px">
@@ -576,17 +611,32 @@
         <p class="hint">點一下可編輯。</p>
         <div id="guests"></div>
       </div>
-      <div class="panel">
+      ${isRoster ? `<div class="panel">
+        <h2>清空名單</h2><p class="hint">刪除這份名單內的所有貴賓（類別保留）。要刪除整份名單，請回系統管理頁。</p>
+        <button class="btn danger" data-act="danger" data-do="clearGuests">刪除全部貴賓</button>
+      </div>` : `<div class="panel">
         <h2>活動前重設</h2><p class="hint">測試完後，可清除所有報到與介紹紀錄，名單會保留。</p>
         <div class="row">
           <button class="btn danger" data-act="danger" data-do="resetStatus">清除報到紀錄</button>
           <button class="btn danger" data-act="danger" data-do="clearGuests">刪除全部名單</button>
         </div>
-      </div>
+      </div>`}
       ${brandFoot}
     </div>`;
   }
+  async function loadRosterPick() {
+    const sel = $('#rosterPick');
+    if (!sel || sel.dataset.loaded) return;
+    sel.dataset.loaded = '1';
+    try {
+      const list = await store.eventRosters(cur.id);
+      sel.innerHTML = list.length
+        ? '<option value="">選擇名單…</option>' + list.map((r) => `<option value="${r.id}">${esc(r.name || '未命名名單')}（${r.guests} 位）</option>`).join('')
+        : '<option value="">名單庫目前是空的</option>';
+    } catch { sel.innerHTML = '<option value="">無法載入名單庫</option>'; delete sel.dataset.loaded; }
+  }
   function renderSetup() {
+    loadRosterPick();
     const d = cur.data, nameInput = $('#evNameInput');
     if (document.activeElement !== nameInput) nameInput.value = d.name || '';
 
@@ -663,7 +713,7 @@
       }
       window.scrollTo(0, 0);
     }
-    const name = cur.data?.name || cur.info?.name || '';
+    const name = (cur.data?.name || cur.info?.name || '') + (cur.kind === 'roster' ? '（名單庫）' : '');
     const evName = $('#evName');
     if (evName) evName.textContent = name;
     document.title = titled(name);
@@ -687,6 +737,18 @@
       if (data) recent.add(cur.id, data.name);
       refresh();
     }, () => { if (cur === mine) { toast('活動密碼已變更，請重新輸入'); lockCurrent(); } });
+  }
+
+  async function openRoster(mine) {
+    try {
+      const data = await store.rosterGet(mine.id);
+      if (cur === mine) Object.assign(cur, { data, loaded: true });
+    } catch (e) {
+      if (cur !== mine) return;
+      if (e?.status === 401) { toast('請先登入系統管理'); location.hash = '#/admin'; return; }
+      Object.assign(cur, { loaded: true, error: e?.status !== 404 });
+    }
+    refresh();
   }
 
   function lockCurrent() {
@@ -753,6 +815,12 @@
         <div id="adminList"><p class="muted small">載入中…</p></div>
       </div>
       <div class="panel">
+        <div class="row"><h2 class="grow" id="rosterCount">名單庫</h2>
+          <button class="btn sm primary" data-act="admNewRoster">＋ 新增名單</button></div>
+        <p class="hint">常用的貴賓名單（例如：民意代表、友校校長）。可從活動「存成名單」，或自行建立；在任何活動的「設定」頁都能匯入重複使用。</p>
+        <div id="rosterList"><p class="muted small">載入中…</p></div>
+      </div>
+      <div class="panel">
         <h2>變更管理者密碼</h2><p class="hint">變更後，其他裝置上的管理者登入都會失效。</p>
         <form class="stack" id="admPwForm">
           <div class="two-col">
@@ -769,7 +837,27 @@
     adminTimer = setInterval(loadAdminList, 10000);
   }
 
+  async function loadRosterList() {
+    const box = $('#rosterList');
+    if (!box || box.querySelector('.armed')) return;
+    let list;
+    try { list = await store.adminRosters(); } catch { return; }
+    if (!$('#rosterList')) return;
+    $('#rosterCount').textContent = `名單庫（${list.length}）`;
+    box.innerHTML = list.length ? list.map((r) => `<div class="adm-ev">
+      <div class="adm-main">
+        <div class="adm-name">${esc(r.name || '未命名名單')}</div>
+        <div class="muted small">${r.guests} 位　·　最後更新 ${fmtTime(r.updatedAt)}</div>
+      </div>
+      <div class="adm-acts">
+        <a class="btn sm" href="#/r/${r.id}">編輯名單</a>
+        <button class="btn sm danger" data-act="admDelRoster" data-id="${r.id}" data-name="${esc(r.name)}">刪除</button>
+      </div>
+    </div>`).join('') : '<div class="empty">名單庫還是空的。可在上方活動按「存成名單」，或按「＋ 新增名單」。</div>';
+  }
+
   async function loadAdminList() {
+    loadRosterList();
     const box = $('#adminList');
     if (!box || box.querySelector('.armed')) return; // 正在確認刪除時不重畫
     let list;
@@ -788,6 +876,8 @@
         <a class="btn sm" href="#/e/${e.id}/desk">報到處</a>
         <a class="btn sm" href="#/e/${e.id}/stage">校長</a>
         <button class="btn sm" data-act="admResetPw" data-id="${e.id}" data-name="${esc(e.name)}">${e.hasPassword ? '重設密碼' : '設定密碼'}</button>
+        <button class="btn sm" data-act="admCopy" data-id="${e.id}" data-name="${esc(e.name)}">複製</button>
+        <button class="btn sm" data-act="admToRoster" data-id="${e.id}" data-name="${esc(e.name)}">存成名單</button>
         <button class="btn sm danger" data-act="admDelete" data-id="${e.id}" data-name="${esc(e.name)}">刪除</button>
       </div>
     </div>`).join('') : '<div class="empty">目前沒有任何活動</div>';
@@ -796,12 +886,18 @@
   function route() {
     clearInterval(adminTimer);
     const m = location.hash.match(/^#\/e\/([\w-]+)\/(setup|desk|stage)$/);
-    if (!m || cur?.id !== m[1]) { unsub?.(); unsub = null; cur = null; shellKey = ''; }
+    const r = location.hash.match(/^#\/r\/([\w-]+)$/);
+    const kind = m ? 'event' : r ? 'roster' : null, id = (m || r)?.[1];
+    if (!kind || cur?.id !== id || cur?.kind !== kind) { unsub?.(); unsub = null; cur = null; shellKey = ''; }
     if (location.hash === '#/admin') renderAdmin();
-    else if (!m) { document.title = titled(''); renderHome(); }
-    else if (cur) { cur.view = m[2]; refresh(); }
-    else {
-      cur = { id: m[1], view: m[2], data: null, loaded: false, locked: false, info: null };
+    else if (!kind) { document.title = titled(''); renderHome(); }
+    else if (cur) { cur.view = m ? m[2] : 'setup'; refresh(); }
+    else if (kind === 'roster') {
+      cur = { kind, id, view: 'setup', data: null, loaded: false, locked: false, info: null };
+      refresh();
+      openRoster(cur);
+    } else {
+      cur = { kind, id, view: m[2], data: null, loaded: false, locked: false, info: null };
       refresh();
       openEvent(cur);
     }
@@ -889,6 +985,60 @@
         store.adminResetPassword(el.dataset.id, fd.password)
           .then(() => { toast('已更新活動密碼'); loadAdminList(); }, (e) => toast(errText(e)));
       });
+    },
+    admCopy(el) {
+      const name = el.dataset.name || '未命名活動';
+      openDialog(`
+        <h3>複製活動</h3>
+        <p class="muted small">複製「${esc(name)}」的類別、權重與貴賓名單，<b>不含</b>報到、介紹與代理紀錄。</p>
+        <label>新活動名稱</label><input class="field" name="name" value="${esc(name)}（複本）" required autocomplete="off">
+        <label>新活動密碼（至少 ${MIN_PW} 碼）</label><input class="field" type="password" name="password" autocomplete="new-password" required>
+        <label>再輸入一次</label><input class="field" type="password" name="confirm" autocomplete="new-password" required>
+        <p class="err" id="dlgErr"></p>
+        <div class="foot"><button class="btn ghost" type="button" data-act="closeDlg">取消</button><button class="btn primary">複製</button></div>`,
+      (fd) => {
+        const bad = !fd.name.trim() ? '請輸入活動名稱' : checkNewPassword(fd.password, fd.confirm);
+        if (bad) { $('#dlgErr').textContent = bad; return false; }
+        store.adminCopy(el.dataset.id, fd.name.trim(), fd.password)
+          .then(() => { toast(`已複製為「${fd.name.trim()}」`); loadAdminList(); }, (e) => toast(errText(e)));
+      });
+    },
+    admToRoster(el) {
+      const name = el.dataset.name || '未命名活動';
+      openDialog(`
+        <h3>存成名單</h3>
+        <p class="muted small">把「${esc(name)}」的貴賓與類別存入名單庫，之後可在其他活動匯入。不含報到紀錄。</p>
+        <label>名單名稱</label><input class="field" name="name" value="${esc(name)} 名單" required autocomplete="off">
+        <div class="foot"><button class="btn ghost" type="button" data-act="closeDlg">取消</button><button class="btn primary">存入名單庫</button></div>`,
+      (fd) => {
+        if (!fd.name.trim()) return false;
+        store.adminToRoster(el.dataset.id, fd.name.trim())
+          .then(() => { toast(`已存入名單庫：${fd.name.trim()}`); loadRosterList(); }, (e) => toast(errText(e)));
+      });
+    },
+    admNewRoster() {
+      openDialog(`
+        <h3>新增名單</h3>
+        <label>名單名稱</label><input class="field" name="name" placeholder="例如：民意代表、友校校長" required autocomplete="off">
+        <div class="foot"><button class="btn ghost" type="button" data-act="closeDlg">取消</button><button class="btn primary">建立並編輯</button></div>`,
+      (fd) => {
+        if (!fd.name.trim()) return false;
+        store.rosterCreate(fd.name.trim()).then((id) => { location.hash = '#/r/' + id; }, (e) => toast(errText(e)));
+      });
+    },
+    async admDelRoster(el) {
+      if (!armed(el)) return;
+      try { await store.rosterDelete(el.dataset.id); toast(`已刪除名單「${el.dataset.name || '未命名名單'}」`); }
+      catch (e) { toast(errText(e)); }
+      loadRosterList();
+    },
+    async importRoster() {
+      const sel = $('#rosterPick');
+      if (!sel?.value) { toast('請先選擇名單'); return; }
+      try {
+        const r = await store.importRoster(cur.id, sel.value);
+        toast(`匯入 ${r.added} 位` + (r.skipped ? `，略過重複 ${r.skipped} 位` : '') + (r.newCats ? `，新增 ${r.newCats} 個類別` : ''));
+      } catch (e) { toast(errText(e)); }
     },
     async admDelete(el) {
       if (!armed(el)) return;
