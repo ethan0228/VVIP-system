@@ -490,7 +490,7 @@ def main():
         print("埠號 %d 已被占用，系統可能已經在執行中。" % PORT)
         sys.exit(1)
 
-    print("貴賓報到系統 v%s 已啟動（關閉這個視窗即停止）\n" % VERSION)
+    print("VVIP-System V1.1版 by Ethan\n貴賓報到系統 v%s 已啟動（關閉這個視窗即停止）\n" % VERSION)
     print_urls()
     print("\n平板需與這台電腦連到同一個網路。資料存放於 data/ 資料夾。")
     if not auth["admin"]:

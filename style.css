@@ -203,7 +203,9 @@ a.btn { display: inline-flex; align-items: center; color: var(--text); }
 .err { color: var(--danger); font-size: .875rem; min-height: 1.2em; margin: 0; }
 .err:empty { min-height: 0; }
 .field.big { font-size: 1.2rem; text-align: center; letter-spacing: .1em; }
-.gate { min-height: calc(100vh - 120px); display: grid; place-items: center; padding: 24px 16px; }
+.gate { min-height: calc(100vh - 120px); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 24px 16px; }
+.brand { display: inline-block; margin-bottom: 10px; padding: 4px 12px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: .8rem; font-weight: 700; letter-spacing: .02em; }
+.brand-foot { text-align: center; color: var(--muted); font-size: .75rem; letter-spacing: .04em; opacity: .8; margin: 20px 0 0; }
 .gate-card { width: min(420px, 100%); text-align: center; padding: 28px 24px; }
 .gate-card > a:first-child { display: block; text-align: left; }
 .gate-card h1 { font-size: 1.4rem; margin: 6px 0 6px; }

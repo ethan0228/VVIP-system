@@ -25,6 +25,9 @@
     ['家長會', 60], ['社區及民間團體', 50], ['校友及其他', 40],
   ];
   const NEW_MS = 90 * 1000; // 報到後多久內標示「剛到」
+  const BRAND = 'VVIP-System V1.1版 by Ethan';
+  const brandFoot = `<p class="brand-foot">${BRAND}</p>`;
+  const titled = (name) => (name ? name + '｜' : '') + '貴賓報到｜VVIP-System';
 
   // ---------- 資料層：示範模式（本機）與 Firebase ----------
   class LocalStore {
@@ -391,7 +394,7 @@
   function renderHome() {
     const list = recent.all();
     app.innerHTML = `<div class="wrap">
-      <div class="hero"><h1>貴賓報到</h1><p>報到處登記，校長的平板即時看到該介紹誰。</p></div>
+      <div class="hero"><div class="brand">${BRAND}</div><h1>貴賓報到</h1><p>報到處登記，校長的平板即時看到該介紹誰。</p></div>
       ${initError ? `<div class="banner">${esc(initError)}</div>` : ''}
       ${mode === 'local' ? '<div class="banner">目前是示範模式：資料只存在這台裝置，無法跨平板同步。設定 Firebase 後即可多台即時同步（見 README）。</div>' : ''}
       <div class="panel">
@@ -580,6 +583,7 @@
           <button class="btn danger" data-act="danger" data-do="clearGuests">刪除全部名單</button>
         </div>
       </div>
+      ${brandFoot}
     </div>`;
   }
   function renderSetup() {
@@ -638,7 +642,7 @@
         </form>`
       : '<p class="hint">這個活動尚未設定密碼，請由系統管理者登入後設定。</p>'}
       <p class="small" style="margin-top:8px"><a href="#/admin">系統管理者登入</a></p>
-    </div></div>`;
+    </div>${brandFoot}</div>`;
   }
 
   function refresh() {
@@ -662,7 +666,7 @@
     const name = cur.data?.name || cur.info?.name || '';
     const evName = $('#evName');
     if (evName) evName.textContent = name;
-    document.title = (name ? name + '｜' : '') + '貴賓報到';
+    document.title = titled(name);
     if (views[key]) views[key][1]();
   }
 
@@ -703,7 +707,7 @@
     </header>`;
   }
   async function renderAdmin() {
-    document.title = '系統管理｜貴賓報到';
+    document.title = titled('系統管理');
     if (!store.secure) {
       app.innerHTML = adminTop(false) + '<p class="center-note">系統管理只在校內網路模式（主機執行 server.py）提供。<br><br><a href="#">回首頁</a></p>';
       return;
@@ -724,7 +728,7 @@
             <button class="btn primary">設定並登入</button><p class="err" id="admErr"></p>
           </form>`
         : `<p class="hint">尚未設定管理者密碼。為了安全，第一次設定只能在主機電腦上操作：請在主機的瀏覽器開啟<br><b>http://localhost:${esc(location.port || '80')}/#/admin</b></p>`}
-      </div></div>`;
+      </div>${brandFoot}</div>`;
       $('#admSetupForm input')?.focus();
       return;
     }
@@ -736,7 +740,7 @@
           <input class="field big" type="password" name="password" placeholder="管理者密碼" autocomplete="current-password" required>
           <button class="btn primary">登入</button><p class="err" id="admErr"></p>
         </form>
-      </div></div>`;
+      </div>${brandFoot}</div>`;
       $('#admLoginForm input')?.focus();
       return;
     }
@@ -758,6 +762,7 @@
           <div class="row"><button class="btn">變更密碼</button><span class="err grow" id="admPwErr"></span></div>
         </form>
       </div>
+      ${brandFoot}
     </div>`;
     loadAdminList();
     clearInterval(adminTimer);
@@ -793,7 +798,7 @@
     const m = location.hash.match(/^#\/e\/([\w-]+)\/(setup|desk|stage)$/);
     if (!m || cur?.id !== m[1]) { unsub?.(); unsub = null; cur = null; shellKey = ''; }
     if (location.hash === '#/admin') renderAdmin();
-    else if (!m) { document.title = '貴賓報到'; renderHome(); }
+    else if (!m) { document.title = titled(''); renderHome(); }
     else if (cur) { cur.view = m[2]; refresh(); }
     else {
       cur = { id: m[1], view: m[2], data: null, loaded: false, locked: false, info: null };
