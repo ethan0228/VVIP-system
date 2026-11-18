@@ -1,0 +1,4 @@
+# Windows 批次檔必須保持 CRLF 換行，其餘檔案用 LF
+*.bat text eol=crlf
+*.command text eol=lf
+*.py text eol=lf

@@ -1,0 +1,10 @@
+# 活動資料與執行紀錄（含貴賓個資，不進版本庫）
+data/
+server.log
+dist/
+
+# 系統與工具檔
+.DS_Store
+.claude/
+__MACOSX/
+*.tmp
