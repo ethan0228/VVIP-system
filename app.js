@@ -59,20 +59,93 @@
     onConnection(cb) { this.db.ref('.info/connected').on('value', (s) => cb(!!s.val())); }
   }
 
-  // 校內網路模式：資料存在執行 server.py 的那台電腦
+  // 校內網路模式：資料存在執行 server.py 的那台電腦；每個活動需要密碼
+  const tokens = {
+    get(k) { try { return localStorage.getItem('vip:token:' + k) || ''; } catch { return ''; } },
+    set(k, v) { try { if (v) localStorage.setItem('vip:token:' + k, v); else localStorage.removeItem('vip:token:' + k); } catch { /* 無法儲存時略過 */ } },
+  };
+  class ApiError extends Error {
+    constructor(status, body) { super(body?.error || 'HTTP ' + status); this.status = status; this.body = body || {}; }
+  }
+  async function api(method, path, body, token) {
+    const headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (token) headers.Authorization = 'Bearer ' + token;
+    const r = await fetch('api/' + path, { method, headers, cache: 'no-store', body: body === undefined ? undefined : JSON.stringify(body) });
+    let data = null;
+    try { data = await r.json(); } catch { /* 沒有內容 */ }
+    if (!r.ok) throw new ApiError(r.status, data);
+    return data;
+  }
+
   class ServerStore {
-    subscribe(id, cb) {
-      const es = new EventSource('api/events/' + id + '/stream');
-      es.onmessage = (e) => cb(JSON.parse(e.data));
-      es.onopen = () => this.conn?.(true);
-      es.onerror = () => this.conn?.(false); // 瀏覽器會自動重新連線，連上後伺服器會補送最新資料
-      return () => es.close();
+    constructor() { this.secure = true; }
+    tok(id) { return tokens.get(id) || tokens.get('admin'); }
+    async access(id) {
+      let info = await api('GET', `events/${id}/info`, undefined, this.tok(id));
+      if (!info.authorized && tokens.get(id)) { // 活動通行證失效，改試管理者通行證
+        tokens.set(id, '');
+        info = await api('GET', `events/${id}/info`, undefined, this.tok(id));
+      }
+      return info;
     }
-    update(id, updates) {
-      return fetch('api/events/' + id, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(updates) })
-        .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); });
+    async login(id, password) { tokens.set(id, (await api('POST', `events/${id}/login`, { password })).token); }
+    logout(id) { tokens.set(id, ''); }
+    async create(name, password, data) {
+      const r = await api('POST', 'events', { name, password, data });
+      tokens.set(r.id, r.token);
+      return r.id;
     }
+    async setPassword(id, password) { tokens.set(id, (await api('POST', `events/${id}/password`, { password }, this.tok(id))).token); }
+    subscribe(id, cb, onDenied) {
+      let es = null, closed = false, timer = null;
+      const open = () => {
+        es = new EventSource(`api/events/${id}/stream?t=${encodeURIComponent(this.tok(id))}`);
+        es.onmessage = (e) => cb(JSON.parse(e.data));
+        es.onopen = () => this.conn?.(true);
+        es.onerror = () => {
+          this.conn?.(false);
+          if (closed || es.readyState !== EventSource.CLOSED) return; // 一般斷線：瀏覽器會自動重連
+          es.close(); // 伺服器拒絕：確認是密碼變更、活動被刪除，還是暫時性錯誤
+          this.access(id).then((info) => {
+            if (closed) return;
+            if (!info.exists) cb(null);
+            else if (info.authorized) timer = setTimeout(open, 500);
+            else onDenied?.();
+          }).catch(() => { if (!closed) timer = setTimeout(open, 3000); });
+        };
+      };
+      open();
+      return () => { closed = true; clearTimeout(timer); es?.close(); };
+    }
+    update(id, updates) { return api('POST', 'events/' + id, updates, this.tok(id)); }
     onConnection(cb) { this.conn = cb; cb(true); }
+
+    // 系統管理
+    adminStatus() { return api('GET', 'admin/status', undefined, tokens.get('admin')); }
+    async adminSetup(password) { tokens.set('admin', (await api('POST', 'admin/setup', { password })).token); }
+    async adminLogin(password) { tokens.set('admin', (await api('POST', 'admin/login', { password })).token); }
+    async adminPassword(password) { tokens.set('admin', (await api('POST', 'admin/password', { password }, tokens.get('admin'))).token); }
+    adminLogout() { tokens.set('admin', ''); }
+    async adminEvents() { return (await api('GET', 'admin/events', undefined, tokens.get('admin'))).events; }
+    async adminDelete(id) { await api('DELETE', 'admin/events/' + id, undefined, tokens.get('admin')); tokens.set(id, ''); }
+    async adminResetPassword(id, password) { await api('POST', `events/${id}/password`, { password }, tokens.get('admin')); }
+  }
+
+  const MIN_PW = 4;
+  function errText(e) {
+    if (e?.status === 403 && e.body.error === 'wrong password') return '密碼錯誤';
+    if (e?.status === 429) return `錯誤次數太多，請 ${e.body.wait || 30} 秒後再試`;
+    if (e?.status === 403 && e.body.error === 'local only') return '第一次設定只能在主機電腦上操作';
+    if (e?.status === 401) return '權限已失效，請重新登入';
+    if (e?.status === 400 && e.body.error === 'password too short') return `密碼至少 ${MIN_PW} 碼`;
+    if (e instanceof ApiError) return '操作失敗（' + e.message + '）';
+    return '無法連線到主機，請檢查網路';
+  }
+  function checkNewPassword(pw, confirm) {
+    if ((pw || '').length < MIN_PW) return `密碼至少 ${MIN_PW} 碼`;
+    if (pw !== confirm) return '兩次輸入的密碼不一致';
+    return '';
   }
 
   const loadScript = (src) => new Promise((ok, fail) => {
@@ -108,7 +181,7 @@
   }
 
   // ---------- 狀態 ----------
-  let cur = null;        // { id, view, data, loaded }
+  let cur = null;        // { id, view, data, loaded, locked, info }
   let unsub = null;
   let shellKey = '';
   const ui = { q: '', filter: 'all', seen: null };
@@ -117,7 +190,10 @@
     all() { try { return JSON.parse(localStorage.getItem('vip:recent')) || []; } catch { return []; } },
     add(id, name) {
       const list = [{ id, name }, ...this.all().filter((e) => e.id !== id)].slice(0, 20);
-      localStorage.setItem('vip:recent', JSON.stringify(list));
+      try { localStorage.setItem('vip:recent', JSON.stringify(list)); } catch { /* 略過 */ }
+    },
+    remove(id) {
+      try { localStorage.setItem('vip:recent', JSON.stringify(this.all().filter((e) => e.id !== id))); } catch { /* 略過 */ }
     },
   };
 
@@ -130,7 +206,11 @@
     (a.checkedInAt || Infinity) - (b.checkedInAt || Infinity) ||
     a.name.localeCompare(b.name, 'zh-Hant');
 
-  const upd = (updates) => store.update(cur.id, updates).catch((e) => { console.error(e); toast('儲存失敗，請檢查網路連線'); });
+  const upd = (updates) => store.update(cur.id, updates).catch((e) => {
+    console.error(e);
+    if (e?.status === 401) { toast('權限已失效，請重新輸入活動密碼'); lockCurrent(); }
+    else toast('儲存失敗，請檢查網路連線');
+  });
   function updUndo(updates, msg) {
     const id = cur.id, prev = {};
     for (const p in updates) {
@@ -315,20 +395,28 @@
       ${initError ? `<div class="banner">${esc(initError)}</div>` : ''}
       ${mode === 'local' ? '<div class="banner">目前是示範模式：資料只存在這台裝置，無法跨平板同步。設定 Firebase 後即可多台即時同步（見 README）。</div>' : ''}
       <div class="panel">
-        <h2>建立新活動</h2><p class="hint">例如：113 學年度校慶典禮</p>
-        <form class="row" id="newEvent">
-          <input class="field grow" name="name" placeholder="活動名稱" required autocomplete="off">
-          <button class="btn primary">建立</button>
+        <h2>建立新活動</h2>
+        <p class="hint">${store.secure ? '設定活動密碼後，報到處與校長平板第一次開啟時都要輸入這組密碼。' : '例如：113 學年度校慶典禮'}</p>
+        <form class="stack" id="newEvent">
+          <input class="field" name="name" placeholder="活動名稱，例如：113 學年度校慶典禮" required autocomplete="off">
+          ${store.secure ? `<div class="two-col">
+            <input class="field" type="password" name="password" placeholder="活動密碼（至少 ${MIN_PW} 碼）" autocomplete="new-password" required>
+            <input class="field" type="password" name="confirm" placeholder="再輸入一次密碼" autocomplete="new-password" required>
+          </div>` : ''}
+          <div class="row">
+            <label class="tick-row grow"><input type="checkbox" name="demo"> 附上範例名單（試用用）</label>
+            <button class="btn primary">建立活動</button>
+          </div>
+          <p class="err" id="newEventErr"></p>
         </form>
-        <p style="margin-top:12px"><button class="btn sm ghost" data-act="demo">建立含範例名單的活動</button></p>
       </div>
       ${list.length ? `<div class="panel"><h2>這台裝置開過的活動</h2><p class="hint"></p>
         <ul class="ev-list">${list.map((e) => `<li><a href="#/e/${e.id}/desk">${esc(e.name || '未命名活動')}<span>›</span></a></li>`).join('')}</ul></div>` : ''}
+      ${store.secure ? '<p class="foot-link"><a href="#/admin">系統管理 ›</a></p>' : ''}
     </div>`;
   }
 
-  function createEvent(name, demo) {
-    const id = uid(12);
+  async function createEvent(name, demo, password) {
     const categories = {}, ids = [];
     DEFAULT_CATS.forEach(([n, w], i) => { ids.push('c' + i); categories['c' + i] = { name: n, weight: w }; });
     const data = { name, createdAt: Date.now(), categories };
@@ -346,8 +434,16 @@
         G('許志偉', '理事長', '本校校友會', 6),
       ].map((g) => [uid(), g]));
     }
-    store.update(id, data).then(() => { location.hash = `#/e/${id}/${demo ? 'desk' : 'setup'}`; })
-      .catch((e) => { console.error(e); toast('建立失敗，請檢查網路連線'); });
+    try {
+      let id;
+      if (store.secure) id = await store.create(name, password, data);
+      else { id = uid(12); await store.update(id, data); }
+      location.hash = `#/e/${id}/${demo ? 'desk' : 'setup'}`;
+    } catch (e) {
+      console.error(e);
+      const box = $('#newEventErr');
+      if (box) box.textContent = '建立失敗：' + errText(e);
+    }
   }
 
   // 報到處
@@ -443,9 +539,21 @@
       </div>
       <div class="panel">
         <h2>平板連結</h2>
-        <p class="hint">${mode === 'local' ? '示範模式下連結只能在這台裝置使用；設定 Firebase 後，其他平板掃 QR code 即可加入。' : location.hostname === 'localhost' || location.hostname === '127.0.0.1' ? '目前是用 localhost 開啟，這裡的連結與 QR code 平板無法使用。請改用啟動視窗顯示的內部網址開啟本頁，再讓平板掃描。' : '用平板掃 QR code 或開啟連結即可加入，建議「加入主畫面」全螢幕使用。'}</p>
+        <p class="hint">${mode === 'local' ? '示範模式下連結只能在這台裝置使用；設定 Firebase 後，其他平板掃 QR code 即可加入。' : location.hostname === 'localhost' || location.hostname === '127.0.0.1' ? '目前是用 localhost 開啟，這裡的連結與 QR code 平板無法使用。請改用啟動視窗顯示的內部網址開啟本頁，再讓平板掃描。' : '用平板掃 QR code 或開啟連結，輸入活動密碼即可加入，建議「加入主畫面」全螢幕使用。'}</p>
         ${link('desk', '報到處')}${link('stage', '校長')}
       </div>
+      ${store.secure ? `<div class="panel">
+        <h2>活動密碼</h2>
+        <p class="hint">平板開啟上方連結時需輸入活動密碼。變更後，其他已登入的平板會被登出，需輸入新密碼。${cur.info?.asAdmin ? '<br>目前以系統管理者身分開啟。' : ''}</p>
+        <form class="stack" id="pwForm">
+          <div class="two-col">
+            <input class="field" type="password" name="password" placeholder="新密碼（至少 ${MIN_PW} 碼）" autocomplete="new-password" required>
+            <input class="field" type="password" name="confirm" placeholder="再輸入一次" autocomplete="new-password" required>
+          </div>
+          <div class="row"><button class="btn">變更密碼</button><span class="err grow" id="pwErr"></span></div>
+        </form>
+        ${cur.info?.asAdmin ? '' : '<p style="margin-top:12px"><button class="btn sm ghost" data-act="logout">讓這台裝置登出此活動</button></p>'}
+      </div>` : ''}
       <div class="panel">
         <h2>類別與權重</h2><p class="hint">數字越大越先介紹；同權重者先報到的在前。</p>
         <div id="cats"></div>
@@ -515,40 +623,193 @@
     setup: [setupShell, renderSetup],
   };
 
+  const VIEW_NAMES = { desk: '報到處', stage: '校長畫面', setup: '活動設定' };
+  function gatePage() {
+    const info = cur.info || {};
+    return `<div class="gate"><div class="panel gate-card">
+      <a class="muted small" href="#">‹ 回首頁</a>
+      <div class="gate-icon" aria-hidden="true">🔒</div>
+      <h1>${esc(info.name || '活動')}</h1>
+      ${info.hasPassword ? `<p class="hint">請輸入活動密碼以開啟${VIEW_NAMES[cur.view]}</p>
+        <form class="stack" id="gateForm">
+          <input class="field big" type="password" name="password" placeholder="活動密碼" autocomplete="current-password" required>
+          <button class="btn primary">進入</button>
+          <p class="err" id="gateErr"></p>
+        </form>`
+      : '<p class="hint">這個活動尚未設定密碼，請由系統管理者登入後設定。</p>'}
+      <p class="small" style="margin-top:8px"><a href="#/admin">系統管理者登入</a></p>
+    </div></div>`;
+  }
+
   function refresh() {
     if (!cur) return;
-    const key = !cur.loaded ? 'loading' : !cur.data ? 'missing' : cur.view;
+    const key = cur.locked ? 'locked' : !cur.loaded ? 'loading' : cur.error ? 'error' : !cur.data ? 'missing' : cur.view;
     if (key !== shellKey) {
       shellKey = key;
-      const body = key === 'loading' ? '<p class="center-note">載入中…</p>'
-        : key === 'missing' ? '<p class="center-note">找不到這個活動，請確認連結是否正確。<br><br><a href="#">回首頁</a></p>'
-        : views[key][0]();
-      app.innerHTML = topBar() + body;
-      paintConn();
+      if (key === 'locked') {
+        app.innerHTML = gatePage();
+        $('#gateForm input')?.focus();
+      } else {
+        const body = key === 'loading' ? '<p class="center-note">載入中…</p>'
+          : key === 'error' ? '<p class="center-note">無法連線到主機，請確認平板與主機在同一個網路。<br><br><a href="javascript:location.reload()">重新整理</a></p>'
+          : key === 'missing' ? '<p class="center-note">找不到這個活動，可能已被刪除，或連結不正確。<br><br><a href="#">回首頁</a></p>'
+          : views[key][0]();
+        app.innerHTML = topBar() + body;
+        paintConn();
+      }
       window.scrollTo(0, 0);
     }
-    $('#evName').textContent = cur.data?.name || '';
-    document.title = (cur.data?.name ? cur.data.name + '｜' : '') + '貴賓報到';
+    const name = cur.data?.name || cur.info?.name || '';
+    const evName = $('#evName');
+    if (evName) evName.textContent = name;
+    document.title = (name ? name + '｜' : '') + '貴賓報到';
     if (views[key]) views[key][1]();
   }
 
+  async function openEvent(mine) {
+    if (store.secure) {
+      let info;
+      try { info = await store.access(mine.id); }
+      catch (e) { if (cur === mine) { cur.loaded = true; cur.error = true; refresh(); } return; }
+      if (cur !== mine) return;
+      Object.assign(cur, { info, error: false, locked: info.exists && !info.authorized });
+      if (!info.exists) { cur.loaded = true; recent.remove(mine.id); }
+      if (!info.exists || cur.locked) { refresh(); return; }
+      shellKey = ''; // 身分可能改變（例如管理者），重畫設定頁
+    }
+    unsub = store.subscribe(mine.id, (data) => {
+      if (cur !== mine) return;
+      cur.data = data; cur.loaded = true;
+      if (data) recent.add(cur.id, data.name);
+      refresh();
+    }, () => { if (cur === mine) { toast('活動密碼已變更，請重新輸入'); lockCurrent(); } });
+  }
+
+  function lockCurrent() {
+    if (!cur || !store.secure) return;
+    unsub?.(); unsub = null;
+    Object.assign(cur, { locked: true, data: null, loaded: false });
+    refresh();
+  }
+
+  // ---------- 系統管理 ----------
+  let adminTimer = null;
+  const fmtTime = (t) => (t ? new Date(t).toLocaleString('zh-TW', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '—');
+  function adminTop(loggedIn) {
+    return `<header class="top">
+      <a class="home" href="#" aria-label="回首頁">‹</a>
+      <div class="ev"><div class="ev-name">系統管理</div><div class="conn on">校內網路模式</div></div>
+      ${loggedIn ? '<button class="btn sm" data-act="admLogout">登出</button>' : ''}
+    </header>`;
+  }
+  async function renderAdmin() {
+    document.title = '系統管理｜貴賓報到';
+    if (!store.secure) {
+      app.innerHTML = adminTop(false) + '<p class="center-note">系統管理只在校內網路模式（主機執行 server.py）提供。<br><br><a href="#">回首頁</a></p>';
+      return;
+    }
+    app.innerHTML = adminTop(false) + '<p class="center-note">載入中…</p>';
+    let st;
+    try { st = await store.adminStatus(); }
+    catch { app.innerHTML = adminTop(false) + '<p class="center-note">無法連線到主機。</p>'; return; }
+    if (location.hash !== '#/admin') return;
+
+    if (!st.configured) {
+      app.innerHTML = adminTop(false) + `<div class="gate"><div class="panel gate-card">
+        <div class="gate-icon" aria-hidden="true">🛡️</div><h1>設定系統管理者密碼</h1>
+        ${st.local ? `<p class="hint">系統管理者可以查看、編輯、刪除所有活動，並重設活動密碼。請妥善保管這組密碼。</p>
+          <form class="stack" id="admSetupForm">
+            <input class="field" type="password" name="password" placeholder="管理者密碼（至少 ${MIN_PW} 碼）" autocomplete="new-password" required>
+            <input class="field" type="password" name="confirm" placeholder="再輸入一次" autocomplete="new-password" required>
+            <button class="btn primary">設定並登入</button><p class="err" id="admErr"></p>
+          </form>`
+        : `<p class="hint">尚未設定管理者密碼。為了安全，第一次設定只能在主機電腦上操作：請在主機的瀏覽器開啟<br><b>http://localhost:${esc(location.port || '80')}/#/admin</b></p>`}
+      </div></div>`;
+      $('#admSetupForm input')?.focus();
+      return;
+    }
+    if (!st.authorized) {
+      store.adminLogout();
+      app.innerHTML = adminTop(false) + `<div class="gate"><div class="panel gate-card">
+        <div class="gate-icon" aria-hidden="true">🛡️</div><h1>系統管理者登入</h1>
+        <form class="stack" id="admLoginForm">
+          <input class="field big" type="password" name="password" placeholder="管理者密碼" autocomplete="current-password" required>
+          <button class="btn primary">登入</button><p class="err" id="admErr"></p>
+        </form>
+      </div></div>`;
+      $('#admLoginForm input')?.focus();
+      return;
+    }
+
+    app.innerHTML = adminTop(true) + `<div class="wrap">
+      <div class="panel">
+        <div class="row"><h2 class="grow" id="adminCount">所有活動</h2>
+          <a class="btn sm" href="#">＋ 建立活動</a><button class="btn sm" data-act="admRefresh">重新整理</button></div>
+        <p class="hint">以管理者身分開啟任何活動不需輸入活動密碼。</p>
+        <div id="adminList"><p class="muted small">載入中…</p></div>
+      </div>
+      <div class="panel">
+        <h2>變更管理者密碼</h2><p class="hint">變更後，其他裝置上的管理者登入都會失效。</p>
+        <form class="stack" id="admPwForm">
+          <div class="two-col">
+            <input class="field" type="password" name="password" placeholder="新密碼（至少 ${MIN_PW} 碼）" autocomplete="new-password" required>
+            <input class="field" type="password" name="confirm" placeholder="再輸入一次" autocomplete="new-password" required>
+          </div>
+          <div class="row"><button class="btn">變更密碼</button><span class="err grow" id="admPwErr"></span></div>
+        </form>
+      </div>
+    </div>`;
+    loadAdminList();
+    clearInterval(adminTimer);
+    adminTimer = setInterval(loadAdminList, 10000);
+  }
+
+  async function loadAdminList() {
+    const box = $('#adminList');
+    if (!box || box.querySelector('.armed')) return; // 正在確認刪除時不重畫
+    let list;
+    try { list = await store.adminEvents(); }
+    catch (e) { if (e?.status === 401) renderAdmin(); else toast(errText(e)); return; }
+    if (!$('#adminList')) return;
+    $('#adminCount').textContent = `所有活動（${list.length}）`;
+    box.innerHTML = list.length ? list.map((e) => `<div class="adm-ev">
+      <div class="adm-main">
+        <div class="adm-name">${esc(e.name || '未命名活動')}${e.hasPassword ? '' : ' <span class="chip warn">未設定密碼</span>'}</div>
+        <div class="muted small">建立 ${fmtTime(e.createdAt)}　·　最後更新 ${fmtTime(e.updatedAt)}</div>
+        <div class="muted small">名單 ${e.guests} 位　·　已報到 ${e.checkedIn}　·　已介紹 ${e.introduced}</div>
+      </div>
+      <div class="adm-acts">
+        <a class="btn sm" href="#/e/${e.id}/setup">設定</a>
+        <a class="btn sm" href="#/e/${e.id}/desk">報到處</a>
+        <a class="btn sm" href="#/e/${e.id}/stage">校長</a>
+        <button class="btn sm" data-act="admResetPw" data-id="${e.id}" data-name="${esc(e.name)}">${e.hasPassword ? '重設密碼' : '設定密碼'}</button>
+        <button class="btn sm danger" data-act="admDelete" data-id="${e.id}" data-name="${esc(e.name)}">刪除</button>
+      </div>
+    </div>`).join('') : '<div class="empty">目前沒有任何活動</div>';
+  }
+
   function route() {
+    clearInterval(adminTimer);
     const m = location.hash.match(/^#\/e\/([\w-]+)\/(setup|desk|stage)$/);
     if (!m || cur?.id !== m[1]) { unsub?.(); unsub = null; cur = null; shellKey = ''; }
-    if (!m) { document.title = '貴賓報到'; renderHome(); return; }
-    if (cur) { cur.view = m[2]; refresh(); }
+    if (location.hash === '#/admin') renderAdmin();
+    else if (!m) { document.title = '貴賓報到'; renderHome(); }
+    else if (cur) { cur.view = m[2]; refresh(); }
     else {
-      cur = { id: m[1], view: m[2], data: null, loaded: false };
+      cur = { id: m[1], view: m[2], data: null, loaded: false, locked: false, info: null };
       refresh();
-      const mine = cur;
-      unsub = store.subscribe(mine.id, (data) => {
-        if (cur !== mine) return;
-        cur.data = data; cur.loaded = true;
-        if (data) recent.add(cur.id, data.name);
-        refresh();
-      });
+      openEvent(cur);
     }
     keepAwake();
+  }
+
+  // 需要按兩次的危險按鈕；第二次按下時回傳 true
+  function armed(el) {
+    if (el.classList.contains('armed')) { el.classList.remove('armed'); return true; }
+    const label = el.textContent;
+    el.classList.add('armed'); el.textContent = '再按一次確認';
+    setTimeout(() => { if (el.classList.contains('armed')) { el.classList.remove('armed'); el.textContent = label; } }, 3000);
+    return false;
   }
 
   // 校長畫面保持螢幕不休眠
@@ -564,7 +825,6 @@
   // ---------- 事件 ----------
   const actions = {
     closeDlg: () => $('#dlg').close(),
-    demo: () => createEvent('校慶典禮（範例）', true),
     filter: (el) => { ui.filter = el.dataset.k; renderDesk(); },
     addGuest: () => guestDialog(null),
     editGuest: (el) => guestDialog(el.dataset.id),
@@ -594,17 +854,45 @@
       navigator.clipboard.writeText(el.dataset.url).then(() => toast('已複製連結'), () => toast('無法複製，請長按連結選取'));
     },
     danger(el) {
-      if (!el.classList.contains('armed')) {
-        const label = el.textContent;
-        el.classList.add('armed'); el.textContent = '再按一次確認';
-        setTimeout(() => { el.classList.remove('armed'); el.textContent = label; }, 3000);
-        return;
-      }
-      el.classList.remove('armed');
+      if (!armed(el)) return;
       if (el.dataset.do === 'clearGuests') { updUndo({ guests: null }, '已刪除全部名單'); return; }
       const updates = {};
       for (const g of guestsOf(cur.data)) for (const k of ['checkedInAt', 'introducedAt', 'proxy']) if (g[k] != null) updates[`guests/${g.id}/${k}`] = null;
       if (Object.keys(updates).length) updUndo(updates, '已清除報到紀錄'); else toast('目前沒有報到紀錄');
+    },
+    logout() {
+      store.logout(cur.id);
+      toast('這台裝置已登出此活動');
+      const id = cur.id;
+      unsub?.(); unsub = null; cur = null; shellKey = '';
+      location.hash = `#/e/${id}/desk`;
+      route();
+    },
+    admLogout() { store.adminLogout(); toast('已登出系統管理'); renderAdmin(); },
+    admRefresh: () => loadAdminList(),
+    admResetPw(el) {
+      openDialog(`
+        <h3>${el.textContent.trim()}</h3>
+        <p class="muted small">${esc(el.dataset.name || '未命名活動')}：變更後，已登入此活動的平板需輸入新密碼。</p>
+        <label>新密碼（至少 ${MIN_PW} 碼）</label><input class="field" type="password" name="password" autocomplete="new-password" required>
+        <label>再輸入一次</label><input class="field" type="password" name="confirm" autocomplete="new-password" required>
+        <p class="err" id="dlgErr"></p>
+        <div class="foot"><button class="btn ghost" type="button" data-act="closeDlg">取消</button><button class="btn primary">儲存</button></div>`,
+      (fd) => {
+        const bad = checkNewPassword(fd.password, fd.confirm);
+        if (bad) { $('#dlgErr').textContent = bad; return false; }
+        store.adminResetPassword(el.dataset.id, fd.password)
+          .then(() => { toast('已更新活動密碼'); loadAdminList(); }, (e) => toast(errText(e)));
+      });
+    },
+    async admDelete(el) {
+      if (!armed(el)) return;
+      try {
+        await store.adminDelete(el.dataset.id);
+        recent.remove(el.dataset.id);
+        toast(`已刪除「${el.dataset.name || '未命名活動'}」`);
+      } catch (e) { toast(errText(e)); }
+      loadAdminList();
     },
   };
 
@@ -612,11 +900,58 @@
     const el = e.target.closest('[data-act]');
     if (el && actions[el.dataset.act]) actions[el.dataset.act](el);
   });
+  // 表單：送出時鎖住按鈕，避免連按
+  async function withForm(form, errId, fn) {
+    const btn = form.querySelector('button:not([type=button])'), err = $('#' + errId);
+    if (err) err.textContent = '';
+    if (btn) btn.disabled = true;
+    try { await fn(Object.fromEntries(new FormData(form))); }
+    catch (ex) { if (err) err.textContent = errText(ex); }
+    finally { if (btn && btn.isConnected) btn.disabled = false; }
+  }
+  const forms = {
+    newEvent: (form) => withForm(form, 'newEventErr', async (fd) => {
+      const name = (fd.name || '').trim();
+      if (!name) return;
+      if (store.secure) {
+        const bad = checkNewPassword(fd.password, fd.confirm);
+        if (bad) { $('#newEventErr').textContent = bad; return; }
+      }
+      await createEvent(name, !!fd.demo, fd.password);
+    }),
+    gateForm: (form) => withForm(form, 'gateErr', async (fd) => {
+      await store.login(cur.id, fd.password);
+      Object.assign(cur, { locked: false, loaded: false });
+      refresh();
+      openEvent(cur);
+    }),
+    pwForm: (form) => withForm(form, 'pwErr', async (fd) => {
+      const bad = checkNewPassword(fd.password, fd.confirm);
+      if (bad) { $('#pwErr').textContent = bad; return; }
+      await store.setPassword(cur.id, fd.password);
+      form.reset();
+      toast('已變更活動密碼，其他平板需重新輸入');
+    }),
+    admSetupForm: (form) => withForm(form, 'admErr', async (fd) => {
+      const bad = checkNewPassword(fd.password, fd.confirm);
+      if (bad) { $('#admErr').textContent = bad; return; }
+      await store.adminSetup(fd.password);
+      renderAdmin();
+    }),
+    admLoginForm: (form) => withForm(form, 'admErr', async (fd) => { await store.adminLogin(fd.password); renderAdmin(); }),
+    admPwForm: (form) => withForm(form, 'admPwErr', async (fd) => {
+      const bad = checkNewPassword(fd.password, fd.confirm);
+      if (bad) { $('#admPwErr').textContent = bad; return; }
+      await store.adminPassword(fd.password);
+      form.reset();
+      toast('已變更管理者密碼');
+    }),
+  };
   document.addEventListener('submit', (e) => {
-    if (e.target.id !== 'newEvent') return;
+    const fn = forms[e.target.id];
+    if (!fn) return;
     e.preventDefault();
-    const name = e.target.name.value.trim();
-    if (name) createEvent(name, false);
+    fn(e.target);
   });
   document.addEventListener('input', (e) => {
     if (e.target.id === 'q') { ui.q = e.target.value; renderDesk(); }

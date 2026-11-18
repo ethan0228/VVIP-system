@@ -193,6 +193,30 @@ textarea.field { resize: vertical; font-family: ui-monospace, SFMono-Regular, Me
 .g-row { display: flex; gap: 10px; align-items: center; width: 100%; text-align: left; padding: 10px 4px; border: 0; border-top: 1px solid var(--line); background: none; }
 .g-row .w { flex: none; width: 40px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; font-size: .875rem; }
 
+/* ---------- 密碼與系統管理 ---------- */
+a.btn { display: inline-flex; align-items: center; color: var(--text); }
+.btn:disabled { opacity: .55; }
+.stack { display: grid; gap: 10px; }
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.tick-row { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: .95rem; }
+.tick-row input { width: 18px; height: 18px; }
+.err { color: var(--danger); font-size: .875rem; min-height: 1.2em; margin: 0; }
+.err:empty { min-height: 0; }
+.field.big { font-size: 1.2rem; text-align: center; letter-spacing: .1em; }
+.gate { min-height: calc(100vh - 120px); display: grid; place-items: center; padding: 24px 16px; }
+.gate-card { width: min(420px, 100%); text-align: center; padding: 28px 24px; }
+.gate-card > a:first-child { display: block; text-align: left; }
+.gate-card h1 { font-size: 1.4rem; margin: 6px 0 6px; }
+.gate-icon { font-size: 2.2rem; margin-top: 8px; }
+.foot-link { text-align: center; margin-top: 8px; }
+.chip.warn { background: var(--warn-soft); color: var(--warn); }
+.adm-ev { display: flex; gap: 14px; align-items: center; padding: 14px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.adm-ev:first-child { border-top: 0; }
+.adm-main { flex: 1; min-width: 220px; }
+.adm-name { font-weight: 700; font-size: 1.05rem; }
+.adm-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+@media (max-width: 560px) { .two-col { grid-template-columns: 1fr; } }
+
 /* ---------- 對話框與提示 ---------- */
 dialog {
   border: 0; border-radius: 20px; padding: 22px; width: min(480px, calc(100vw - 32px));
